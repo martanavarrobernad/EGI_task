@@ -1,0 +1,326 @@
+from psychopy import prefs
+import os
+
+# 1. CONFIGURACIÓN TÉCNICA
+prefs.hardware['audioLib'] = 'ptb'
+prefs.hardware['audioLatencyMode'] = '1'
+
+import psychtoolbox as ptb
+import u3
+import time
+import random
+import numpy as np
+import pandas as pd
+from psychopy import visual, core, event, sound, data, gui
+from egi_pynetstation.NetStation import NetStation
+
+# --- CONFIGURACIÓN INICIAL ---
+_thisDir = os.path.dirname(os.path.abspath(__file__))
+expName = 'MULTICONS_FINAL'
+expInfo = {'Participant ID': '', 'LabJack Mode': ['Connected', 'Simulated']}
+dlg = gui.DlgFromDict(dictionary=expInfo, title=expName)
+if not dlg.OK: core.quit()
+
+# --- PARÁMETROS DEL PARADIGMA ---
+TOTAL_MAIN = 400
+WARMUP_TRIALS = 20  
+P_S1_DEV, P_S2_DEV = 0.125, 0.125
+P_TARGET = 0.05
+P_S1_STD, P_S2_STD = 0.35, 0.35
+
+ESTIM_DUR = 0.0002    
+JITTER_STEPS = [0.000, 0.025, 0.050, 0.075, 0.100]
+
+VISUAL_CYCLE = 0.51  
+TARGET_PROB_VISUAL = 0.18  
+MAX_NON_TARGET_STREAK = 7  
+
+LETTERS_BASE = list("ABCDEFGHJKLMNPQRSTUVWXYZ") 
+random.shuffle(LETTERS_BASE)
+session_targets_pool = [LETTERS_BASE[i:i+3] for i in range(0, 36, 3)]
+STIM_POOL = [L.upper() for L in LETTERS_BASE] + [L.lower() for L in LETTERS_BASE]
+VISUAL_COLORS = ['cyan', '#8B8000', 'black', 'magenta', 'red']
+
+# Hardware y Frecuencias
+IP_NS, IP_AMP, PORT_NS = '10.10.10.42', '10.10.10.51', 55513
+PIN_ESTIM = 4  
+SOUND_BASES = [400, 800, 1600] 
+SOUND_PATHS = [os.path.join(_thisDir, "audio_files", f"sound_{f}Hz.wav") for f in SOUND_BASES]
+
+# --- GENERADORES DE SECUENCIAS ---
+def crear_secuencia_warmup():
+    pool = (['S1_STD'] * 10 + ['S2_STD'] * 9 + ['target_aud'] * 1)
+    random.shuffle(pool)
+    return pool
+
+def crear_secuencia_main_restringida():
+    # 1. Calculamos la cantidad teórica de targets basada en la proporción (400 * 0.05 = 20)
+    n_targ_teorico = int(TOTAL_MAIN * P_TARGET)
+    
+    # 2. Aplicamos el margen estricto de +/- 4 targets
+    min_targets = n_targ_teorico - 4  # 16 si el total es 400 y el % es 5
+    max_targets = n_targ_teorico + 4  # 24 si el total es 400 y el % es 5
+    
+    # 3. Elegimos el número definitivo de targets para este bloque al azar en ese rango
+    n_targ = random.randint(min_targets, max_targets)
+    
+    # 4. Los desviados se calculan estrictamente con las proporciones del inicio
+    n_s1_dev = int(TOTAL_MAIN * P_S1_DEV) 
+    n_s2_dev = int(TOTAL_MAIN * P_S2_DEV) 
+    
+    # 5. El resto de ensayos disponibles se absorbe dinámicamente por los estándares
+    ensayos_especiales = n_s1_dev + n_s2_dev + n_targ
+    ensayos_estandares_restantes = TOTAL_MAIN - ensayos_especiales 
+    
+    # Repartimos equitativamente el espacio restante entre ambos estándares
+    n_s1_std = ensayos_estandares_restantes // 2
+    n_s2_std = ensayos_estandares_restantes - n_s1_std  # Absorbe el impar si lo hubiera
+    
+    # 6. Creamos los grupos de ensayos y mezclamos
+    especiales = (['S1_DEV'] * n_s1_dev + ['S2_DEV'] * n_s2_dev + ['target_aud'] * n_targ)
+    standards = (['S1_STD'] * n_s1_std + ['S2_STD'] * n_s2_std)
+    
+    random.shuffle(especiales)
+    random.shuffle(standards)
+    
+    final_seq = standards 
+    
+    # 7. Inserción con restricción de no adyacencia (evitar especiales seguidos)
+    for trial in especiales:
+        inserted = False
+        attempts = 0
+        while not inserted and attempts < 2000:
+            pos = random.randint(2, len(final_seq) - 2)
+            entorno = final_seq[pos-2 : pos+2]
+            if not any(item in ['S1_DEV', 'S2_DEV', 'target_aud'] for item in entorno):
+                final_seq.insert(pos, trial)
+                inserted = True
+            attempts += 1
+        if not inserted: 
+            final_seq.insert(random.randint(0, len(final_seq)), trial)
+            
+    return final_seq
+
+# --- INICIALIZACIÓN HARDWARE ---
+POOL_SONIDOS = []
+for i, path in enumerate(SOUND_PATHS):
+    s = sound.Sound(path, name=f"{SOUND_BASES[i]}Hz")
+    s.setVolume(0.3)
+    POOL_SONIDOS.append(s)
+
+ROLES_BASE = [(0, 1, 2), (1, 2, 0), (2, 0, 1)]
+BLOCK_ROLES = ROLES_BASE * 4 
+
+subj_id = expInfo['Participant ID'] if expInfo['Participant ID'] != '' else 'test'
+DIR_BASE = os.path.join(_thisDir, "data_experiment", f"sub-{subj_id}")
+if not os.path.exists(DIR_BASE): os.makedirs(DIR_BASE)
+
+eci_client = None
+try:
+    eci_client = NetStation(IP_NS, PORT_NS)
+    eci_client.connect(ntp_ip = IP_AMP)
+    eci_client.begin_rec()
+    eci_client.send_event(event_type='STRT', label='STRT')
+except: print(">>> EGI: SIMULATION MODE")
+    
+dev = None
+if expInfo['LabJack Mode'] == 'Connected':
+    try:
+        dev = u3.U3()
+        dev.configIO(FIOAnalog=15)
+    except: print(">>> LabJack: ERROR")
+
+# Ventana
+win = visual.Window(size=[1280, 720], fullscr=False, color=[0.5, 0.5, 0.5], units='height', winType='pyglet', allowGUI=True)
+txt_rsvp = visual.TextStim(win, height=0.15, font='Arial', bold=True, text='')
+fix_cross = visual.TextStim(win, text='+', height=0.08, color='black') 
+
+# Texto
+instr = visual.TextStim(win, height=0.05, color='black', wrapWidth=1.2, 
+                        font='Arial', alignText='center', anchorHoriz='center', pos=(0, 0))
+
+block_clock = core.Clock()
+
+# --- BUCLE DE BLOQUES ---
+for b_idx, roles in enumerate(BLOCK_ROLES):
+    idx_estim, idx_ctrl, idx_count = roles
+    cond = 'inattentive' if b_idx < 6 else 'attentive'
+    f_S1, f_S2, f_S3 = SOUND_BASES[idx_estim], SOUND_BASES[idx_ctrl], SOUND_BASES[idx_count]
+    
+    current_targets_v = session_targets_pool[b_idx % len(session_targets_pool)]
+    current_distractors_v = [x for x in STIM_POOL if x not in current_targets_v]
+
+    print(f"\n{'='*60}")
+    print(f" LOADING BLOCK {b_idx+1} / 12 ({cond.upper()})")
+    print(f" SOUND CONFIG: S1={f_S1}Hz | S2={f_S2}Hz | S3(Target)={f_S3}Hz")
+    if cond == 'inattentive':
+        print(f" VISUAL TARGETS: {', '.join(current_targets_v)}")
+    print(f"{'='*60}")
+
+    familiarization = True
+    while familiarization:
+        if cond == 'inattentive':
+            instr.text = (f"BLOCK {b_idx+1}\n\n"
+"Letters will appear rapidly on the screen.\n\n"
+f"Your task is to MENTALLY COUNT these 3 letters:\n"
+f"{', '.join(current_targets_v)}\n\n"
+"Keep your eyes fixed on the center.\n"
+"Completely ignore any sounds or sensations.")
+        else:
+            instr.text = (f"BLOCK {b_idx+1}\n\n"
+"Listen to the sounds for this block:\n\n"
+"[1]: Sound 1 (S1)\n"
+"[2]: Sound 2 (S2)\n"
+"[3]: TARGET (S3)\n\n"
+"Your task: MENTALLY COUNT Sound 3.\n"
+"Notice how S1 and S2 predict the arm stimulation.")
+        
+        instr.draw(); win.flip()
+        keys = event.waitKeys(keyList=['1', '2', '3', 'space', 'escape'])
+        if '1' in keys: POOL_SONIDOS[idx_estim].play()
+        elif '2' in keys: POOL_SONIDOS[idx_ctrl].play()
+        elif '3' in keys: POOL_SONIDOS[idx_count].play()
+        elif 'space' in keys: familiarization = False
+        elif 'escape' in keys: core.quit()
+
+    if eci_client: 
+        try:
+            eci_client.send_event(event_type='BlSt', label=f'BL{b_idx+1:02d}')
+            core.wait(0.1)
+            eci_client.send_event(event_type='CONF', label=f"S1:{f_S1}_S2:{f_S2}_S3:{f_S3}")
+        except: pass
+
+    seq_types = crear_secuencia_warmup() + crear_secuencia_main_restringida()
+    total_trials = len(seq_types)
+    c_aud_t, c_vis_t = 0, 0
+    this_block_results = []
+    visual_cycle_start, non_target_streak, previous_char, was_target = -VISUAL_CYCLE, 0, "", False
+    block_clock.reset()
+
+    # Inicializamos el reloj interno de ensayos secuenciales
+    trial_clock = core.Clock()
+
+    print(f"--- BLOCK {b_idx+1} STARTED ---")
+
+    for idx, t_type in enumerate(seq_types):
+        fase = "WARMUP" if idx < WARMUP_TRIALS else "MAIN"
+        jitter = random.choice(JITTER_STEPS)
+        
+        if t_type == 'S1_STD': s_obj, estim, a_label, a_type = POOL_SONIDOS[idx_estim], True, "AU01", "S1ST"
+        elif t_type == 'S1_DEV': s_obj, estim, a_label, a_type = POOL_SONIDOS[idx_estim], False, "AU01", "S1DV"
+        elif t_type == 'S2_STD': s_obj, estim, a_label, a_type = POOL_SONIDOS[idx_ctrl], False, "AU02", "S2ST"
+        elif t_type == 'S2_DEV': s_obj, estim, a_label, a_type = POOL_SONIDOS[idx_ctrl], True, "AU02", "S2DV"
+        else: # target_aud
+            s_obj, estim, a_label = POOL_SONIDOS[idx_count], random.random() < 0.5, "AU03"
+            a_type = "TGon" if estim else "TGof"
+            if fase == "MAIN": c_aud_t += 1
+
+        pct = (idx + 1) / total_trials * 100
+        print(f"\r Progress: {pct:5.1f}% | Trial {idx+1:03d}/{total_trials} | Phase: {fase:<6} | Last Stim: {a_type:<4} (Estim: {'ON ' if estim else 'OFF'})", end='', flush=True)
+
+        # -----------------------------------------------------------------
+        # 1. ACTUALIZACIÓN VISUAL (AL INICIO DEL TRIAL)
+        # -----------------------------------------------------------------
+        if cond == 'inattentive':
+            now_v = block_clock.getTime()
+            if now_v >= (visual_cycle_start + VISUAL_CYCLE):
+                visual_cycle_start = now_v
+                force_t = non_target_streak >= MAX_NON_TARGET_STREAK
+                if (random.random() < TARGET_PROB_VISUAL or force_t) and not was_target:
+                    char = random.choice([t for t in current_targets_v if t != previous_char])
+                    non_target_streak, was_target, v_label = 0, True, 'TRGT'
+                    if fase == "MAIN": c_vis_t += 1
+                else:
+                    char = random.choice([d for d in current_distractors_v if d != previous_char])
+                    non_target_streak, was_target, v_label = non_target_streak + 1, False, 'NTRG'
+                
+                txt_rsvp.text, txt_rsvp.color = char, random.choice(VISUAL_COLORS)
+                previous_char = char
+                if eci_client: 
+                    try: eci_client.send_event(event_type='VISL', label=v_label)
+                    except: pass
+                txt_rsvp.draw(); win.flip()
+        else:
+            fix_cross.draw(); win.flip()
+
+        # -----------------------------------------------------------------
+        # 2. EJECUCIÓN TEMPORAL ESTRICTA DEL TRIAL
+        # -----------------------------------------------------------------
+        trial_clock.reset() # Reiniciamos el reloj para controlar este ensayo de forma aislada
+        
+        # --- [A] DISPARO DE AUDIO ---
+        s_obj.seek(0)
+        a_onset = s_obj.play(when=ptb.GetSecs())
+        a_onset_global = core.getTime() 
+        
+        if eci_client:
+            try:
+                eci_client.send_event(event_type=a_label, label=a_type)
+                core.wait(0.002) # Pausa mínima para estabilidad de red en NetStation
+            except: pass
+
+        # --- [B] ESPERA PRECISA DE 200 MS HASTA LA ESTIMULACIÓN ---
+        while trial_clock.getTime() < 0.200:
+            pass 
+
+        # --- [C] DISPARO DE ESTIMULACIÓN LABJACK (A LOS 200 ms) ---
+        e_onset_global = 0
+        if estim and dev:
+            e_onset_global = core.getTime()
+            dev.getFeedback(u3.BitStateWrite(PIN_ESTIM, 1))
+            core.wait(ESTIM_DUR) 
+            dev.getFeedback(u3.BitStateWrite(PIN_ESTIM, 0))
+            if eci_client:
+                try: eci_client.send_event(event_type='ESTI', label='ESon')
+                except: pass
+        else:
+            if eci_client:
+                try: eci_client.send_event(event_type='ESTI', label='ESof')
+                except: pass
+
+        # --- [D] PERÍODO DE REGISTRO POST-ESTIMULACIÓN (500 MS) ---
+        # El tiempo objetivo es: 200 ms previos + duración del pulso + 500 ms de registro
+        tiempo_post_estim = 0.200 + ESTIM_DUR + 0.500
+        while trial_clock.getTime() < tiempo_post_estim:
+            pass
+
+        # --- [E] PERÍODO DE JITTER VARIABLE (0 a 100 ms) ---
+        tiempo_total_trial = tiempo_post_estim + jitter
+        while trial_clock.getTime() < tiempo_total_trial:
+            pass
+
+        # -----------------------------------------------------------------
+        # 3. GUARDADO DE DATOS Y MÉTRICAS DE VERIFICACIÓN
+        # -----------------------------------------------------------------
+        audio_ms = round(a_onset_global * 1000, 3)
+        estim_ms = round(e_onset_global * 1000, 3) if e_onset_global > 0 else 0
+        
+        this_block_results.append({
+            "subject": subj_id, "block": b_idx + 1, "condition": cond, "fase": fase, 
+            "trial_type": a_type, "freq_hz": s_obj.name, "is_estim": 1 if estim else 0, 
+            "jitter_scheduled": jitter, "vis_char": txt_rsvp.text if cond == 'inattentive' else "+", 
+            "is_vis_target": 1 if was_target else 0,
+            "audio_onset_ms": audio_ms,
+            "estim_onset_ms": estim_ms,
+            "real_inter_stim_ms": round((e_onset_global - a_onset_global) * 1000, 3) if e_onset_global > 0 else 0
+        })
+        if 'escape' in event.getKeys(): core.quit()
+
+    # --- INFORME FINAL EN EL RUNNER ---
+    print() 
+    print(f"\n > BLOCK {b_idx+1} COMPLETED")
+    print(f" > Auditory Targets (presented in MAIN): {c_aud_t}")
+    if cond == 'inattentive':
+        print(f" > Visual Targets (presented in MAIN): {c_vis_t}")
+    print(f" > Data saved to: sub-{subj_id}_bl-{b_idx+1}.csv\n")
+
+    core.wait(0.5)
+    if eci_client:
+        try: eci_client.send_event(event_type='BlEn', label=f'EN{b_idx+1:02d}')
+        except: pass
+    pd.DataFrame(this_block_results).to_csv(os.path.join(DIR_BASE, f"sub-{subj_id}_bl-{b_idx+1}.csv"), index=False)
+
+if eci_client:
+    try: eci_client.send_event(event_type='STOP', label='STOP')
+    except: pass
+win.close(); core.quit()
