@@ -1,40 +1,26 @@
-from psychopy import prefs
+import numpy as np
+from scipy.io import wavfile
 import os
 
-# 1. CONFIGURACIÓN TÉCNICA (Modo 1 para compatibilidad, motor ptb para precisión)
-prefs.hardware['audioLib'] = 'ptb'
-prefs.hardware['audioLatencyMode'] = '1' # Ajustado según tu hardware[aiter: 1]
+def create_and_save_harmonic_sound(f_base, duration=0.050, sr=44100, folder="audio_files"):
+    if not os.path.exists(folder):
+        os.makedirs(folder)
+    
+    t = np.linspace(0, duration, int(sr * duration), endpoint=False)
+    # Generar onda armónica: Fundamental + 2do Armónico
+    wave = (np.sin(2 * np.pi * f_base * t) + 0.5 * np.sin(2 * np.pi * (f_base * 2) * t))
+    # Normalizar a 16-bit PCM (formato estándar para archivos .wav)
+    wave = wave / np.max(np.abs(wave))
+    wave_int16 = (wave * 32767).astype(np.int16)
+    
+    file_name = f"sound_{f_base}Hz.wav"
+    file_path = os.path.join(folder, file_name)
+    wavfile.write(file_path, sr, wave_int16)
+    print(f"Archivo guardado: {file_path}")
 
-import psychtoolbox as ptb
-import u3
-import time
-import random
-import numpy as np
-import pandas as pd
-from psychopy import visual, core, event, sound, data, gui
-from egi_pynetstation.NetStation import NetStation
-
-# Ajustes Globales
-_thisDir = os.path.dirname(os.path.abspath(__file__))
-expName = 'MULTICONS_EXP'
-expInfo = {
-    'Participant ID': '', 
-    'Age': '', 
-    'Gender (M/F)': '',
-    'LabJack Mode': ['Connected', 'Simulated'],
-    'date': data.getDateStr(),
-    'expName': expName
-}
-
-dlg = gui.DlgFromDict(dictionary=expInfo, sortKeys=False, title=expName)
-if not dlg.OK: core.quit()
-
-# Parámetros Técnicos
-SOUND_DUR = 0.050      
-PREP_TIME = 0.200      
-RESP_WINDOW = 0.500    
-ESTIM_DUR = 0.0002     
-JITTER_STEPS = [0.050, 0.060, 0.070, 0.080, 0.090, 0.100] 
+# Generar los 3 sonidos base
+for freq in [400, 800, 1600]:
+    create_and_save_harmonic_sound(freq)
 
 IP_NS, IP_AMP, PORT_NS = '10.10.10.42', '10.10.10.51', 55513
 PIN_ESTIM = 4  
